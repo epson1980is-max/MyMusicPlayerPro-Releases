@@ -1,0 +1,89 @@
+name: Verify the My Music Player Pro 1.5.7 update
+on:
+  push:
+    branches: ['release/smb-1.5.7-d3e9b006']
+    paths: ['.github/workflows/verify.yml','check_smb.py','delta.xz','reconstruct.py']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools build-tools;35.0.0"
+      - name: Verify the signed package against the published base
+        run: |
+          set -euo pipefail
+          curl --retry 3 -fsSL "https://github.com/epson1980is-max/MyMusicPlayerPro-Releases/releases/download/v1.5.6/MyMusicPlayerPro-v1.5.6.apk" -o base.apk
+          python3 reconstruct.py
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=MyMusicPlayerPro-v1.5.7.apk
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee verified.txt
+          grep -F 'certificate SHA-256 digest: a7d6bc82d339af8fb4973c18956fae23b6492b1f7628bbc9848911387f291632' verified.txt
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" > badging.txt
+          grep -F "package: name='com.mymusic.player' versionCode='21' versionName='1.5.7'" badging.txt
+          grep -F "launchable-activity: name='com.mymusic.player.MainActivity'" badging.txt
+      - name: Install over 1.5.6 and test playback and connection persistence on port 4450
+        timeout-minutes: 13
+        run: |
+          set -eu
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libpulse0 samba
+          sudo systemctl stop smbd nmbd || true
+          sudo useradd -M -s /usr/sbin/nologin musicfixture
+          export FIXTURE_PASS="$(openssl rand -hex 12)"
+          echo "::add-mask::$FIXTURE_PASS"
+          printf '%s\n%s\n' "$FIXTURE_PASS" "$FIXTURE_PASS" | sudo smbpasswd -s -a musicfixture
+          mkdir -p /tmp/player-fixture/Music/Folder/Sub
+          python3 -c 'import wave; f=wave.open("/tmp/player-fixture/Music/Folder/Sub/PlaybackTest.wav","wb");f.setparams((2,2,44100,0,"NONE",""));f.writeframes(bytes(44100*4*180));f.close()'
+          cat > "$RUNNER_TEMP/smb.conf" <<'SMB'
+          [global]
+          log level = 3
+          interfaces = 127.0.0.1
+          bind interfaces only = yes
+          server min protocol = SMB2
+          server max protocol = SMB2_10
+          map to guest = Bad User
+          smb ports = 4450
+          [Music]
+          path = /tmp/player-fixture/Music
+          read only = yes
+          guest ok = no
+          SMB
+          sudo smbd -s "$RUNNER_TEMP/smb.conf" -D
+          sudo ss -ltn | grep ':4450'
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm || sudo chown "$(id -un)" /dev/kvm
+          sdkmanager "emulator" "system-images;android-34;default;x86_64"
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n test -k "system-images;android-34;default;x86_64" -d pixel_4
+          ini=$(find "$HOME" "$RUNNER_TEMP" -name test.ini -path '*/avd/*' -print -quit)
+          if [[ -n "$ini" ]]; then export ANDROID_AVD_HOME="$(dirname "$ini")"; fi
+          avdmanager list avd
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-snapshot -no-boot-anim -no-audio -gpu swiftshader_indirect -no-snapshot-save -camera-back none >emulator.log 2>&1 &
+          trap 'tail -20 emulator.log; timeout 5 adb logcat -b crash -d | tail -70; timeout 5 adb emu kill || true' EXIT
+          PID=$!
+          sleep 6
+          head -30 emulator.log
+          kill -0 "$PID"
+          timeout 110 adb wait-for-device
+          for i in {1..90}; do if [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; then break; fi; sleep 2; done
+          adb shell input keyevent 82
+          timeout 100 adb install -g base.apk
+          adb shell dumpsys package com.mymusic.player | grep -F versionName=1.5.6
+          uid1=$(adb shell pm list packages -U com.mymusic.player)
+          timeout 100 adb install -r -g MyMusicPlayerPro-v1.5.7.apk
+          adb shell dumpsys package com.mymusic.player | grep -F versionName=1.5.7
+          test "$uid1" = "$(adb shell pm list packages -U com.mymusic.player)"
+          adb shell settings put secure show_ime_with_hard_keyboard 0
+          adb shell appops set com.mymusic.player MANAGE_EXTERNAL_STORAGE allow
+          timeout 285 python3 check_smb.py
