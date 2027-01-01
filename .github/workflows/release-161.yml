@@ -1,0 +1,109 @@
+name: Publish signed My Music Player Pro 1.6.1
+on:
+  push:
+    branches: ['release/ota-1.6.1-7d652445']
+    paths: ['.github/workflows/release-161.yml', 'CHANGELOG-1.6.1-RU.txt', 'delta.vcdiff.xz']
+permissions:
+  contents: read
+concurrency:
+  group: ota-161-stable
+  cancel-in-progress: false
+env:
+  APK: MyMusicPlayerPro-v1.6.1.apk
+  APK_SHA: 7d65244532a2bb4a9792121e336630f25ac3d5d29bf61387741ed9c571255106
+  CERT_SHA: a7d6bc82d339af8fb4973c18956fae23b6492b1f7628bbc9848911387f291632
+  PREV_SHA: d3e9b006113fba21cc1114733e4a0d6872c6edd187df32c671679e2828ec9062
+  PATCH_SHA: 6fded2ac5bace5c164c993ab3b330ad17aa15405c50f517584d0871765e9a84c
+  NOTES: CHANGELOG-1.6.1-RU.txt
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reproduce and verify the exact signed APK
+        run: |
+          set -euo pipefail
+          echo "$PATCH_SHA  delta.vcdiff.xz" | sha256sum --check
+          curl --retry 3 -fsSL 'https://github.com/epson1980is-max/MyMusicPlayerPro-Releases/releases/download/v1.5.7/MyMusicPlayerPro-v1.5.7.apk' -o old.apk
+          echo "$PREV_SHA  old.apk" | sha256sum --check
+          sudo apt-get -qq update > /dev/null
+          sudo apt-get -qq install -y xdelta3
+          xz -d delta.vcdiff.xz
+          xdelta3 -d -R -s old.apk delta.vcdiff "$APK"
+          echo "$APK_SHA  $APK" | sha256sum --check
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/apksigner" verify --print-certs old.apk | grep -i "$CERT_SHA"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee signer.txt
+          grep -i "$CERT_SHA" signer.txt
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/aapt" dump badging "$APK" > badging.txt
+          grep -F "package: name='com.mymusic.player' versionCode='25' versionName='1.6.1'" badging.txt
+          grep -F "launchable-activity: name='com.mymusic.player.MainActivity'" badging.txt
+          python3 -c 'from pathlib import Path; assert 1 <= len(Path("CHANGELOG-1.6.1-RU.txt").read_text().encode("utf-16-le")) // 2 <= 2000'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-161
+          path: |
+            MyMusicPlayerPro-v1.6.1.apk
+            CHANGELOG-1.6.1-RU.txt
+          retention-days: 2
+          if-no-files-found: error
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-161
+      - name: Check draft metadata before switching the public OTA channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$APK_SHA  $APK" | sha256sum --check
+          repo="$GITHUB_REPOSITORY"
+          test "$repo" = 'epson1980is-max/MyMusicPlayerPro-Releases'
+          current=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
+          test "$current" = 'v1.5.7'
+          gh api "repos/$repo/releases?per_page=100" --jq '.[].tag_name' > versions.txt
+          if grep -Fxq v1.6.1 versions.txt; then echo "Release already exists"; exit 1; fi
+          gh api "repos/$repo/git/matching-refs/tags/v1.6.1" --jq '.[].ref' > refs.txt
+          if grep -Fxq refs/tags/v1.6.1 refs.txt; then echo "Tag already exists"; exit 1; fi
+          gh release create v1.6.1 "$APK" --repo "$repo" --target "$GITHUB_SHA" --draft --title 'My Music Player Pro 1.6.1 · SMB и эквалайзер' --notes-file "$NOTES"
+          gh api "repos/$repo/releases?per_page=100" --jq '.[] | select(.tag_name=="v1.6.1" and .draft==true)' > draft.json
+          rid=$(jq -er '.id' draft.json)
+          gh api "repos/$repo/releases/$rid" > details.json
+          python3 - <<'PY'
+          import json,os,pathlib
+          r=json.load(open('details.json'))
+          assert r['draft'] and not r['prerelease'] and r['tag_name']=='v1.6.1'
+          assert r['target_commitish']==os.environ['GITHUB_SHA']
+          assert r['body'].replace('\r\n','\n').strip()==pathlib.Path(os.environ['NOTES']).read_text().strip()
+          asset,=r['assets']
+          assert asset['name']==os.environ['APK'] and asset['state']=='uploaded'
+          assert asset['size']==163185027 and asset['digest']=='sha256:'+os.environ['APK_SHA']
+          PY
+          test "$(gh api "repos/$repo/releases/latest" --jq .tag_name)" = 'v1.5.7'
+          gh api -X PATCH "repos/$repo/releases/$rid" -F draft=false -F prerelease=false -f make_latest=true --jq .html_url
+      - name: Confirm public release metadata and redownload the APK
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v1.6.1/$APK"
+          for attempt in {1..12}; do
+            if curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest" > public.json && jq -e --arg url "$url" --arg digest "sha256:$APK_SHA" '.tag_name=="v1.6.1" and (.draft==false) and (.prerelease==false) and (.assets|length)==1 and .assets[0].browser_download_url==$url and .assets[0].digest==$digest' public.json; then
+              curl --retry 3 -fsSL "$url" -o public.apk
+              echo "$APK_SHA  public.apk" | sha256sum --check
+              cmp "$APK" public.apk
+              echo "Public OTA release and download confirmed"
+              exit 0
+            fi
+            sleep 7
+          done
+          exit 1
